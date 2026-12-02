@@ -5,17 +5,36 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { CacheService } from '../cache/cache.service';
 import { CreatePromptDto } from './dto/create-prompt.dto';
 import { ListPromptsDto } from './dto/list-prompts.dto';
 import { UpdatePromptDto } from './dto/update-prompt.dto';
 
 @Injectable()
 export class PromptsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cache: CacheService, // 缓存管家（Task 4，@Global 注入免装配）
+  ) {}
 
   async findAll(userId: number, dto: ListPromptsDto) {
     const page = dto.page ?? 1; // ?? 是 JS 的「空位合并」：没传就取默认值
     const pageSize = dto.pageSize ?? 10;
+
+    // ===== Task 4 · 读路径缓存 =====
+    // 键里带「数据版本号」：任何写操作 bump 版本号 → 旧键对不上号 → 天然失效。
+    // 效果：改完立刻能看到新列表（不会读到旧缓存），失效成本 O(1)
+    const ver = await this.cache.getUserVersion(userId);
+    const cacheKey = `prompts:list:v${ver}:${userId}:p${page}s${pageSize}:k${dto.keyword ?? '-'}`;
+    const cached = await this.cache.getJson<{
+      items: unknown[];
+      total: number;
+      page: number;
+      pageSize: number;
+    }>(cacheKey);
+    if (cached) {
+      return cached; // 缓存命中：一枪 Redis 搞定，数据库今天不用上班
+    }
 
     // keyword 可选：传了才拼进 where；... 是对象展开，没传就不加这个键
     const where = {
@@ -46,7 +65,10 @@ export class PromptsService {
       tags: row.tags.map((pt) => pt.tag), // 同款拍平：只给前端 tag 本体
     }));
 
-    return { items, total, page, pageSize };
+    const result = { items, total, page, pageSize };
+    // TTL 60 秒：职责是「回收旧版本键的垃圾」，不是保鲜期——版本号才是保鲜机制
+    await this.cache.setJson(cacheKey, result, 60);
+    return result;
   }
 
   async findOne(userId: number, id: number) {
@@ -92,7 +114,9 @@ export class PromptsService {
         data: { promptId: prompt.id, body: prompt.body, source: 'edit' },
       });
     }
-    return this.prisma.prompt.update({ where: { id }, data: dto });
+    const updated = await this.prisma.prompt.update({ where: { id }, data: dto });
+    await this.cache.bumpUserVersion(userId); // 写操作 = 列表缓存版本+1，下次列表立刻见新
+    return updated;
   }
 
   /**
@@ -130,15 +154,18 @@ export class PromptsService {
     await this.prisma.promptSnapshot.create({
       data: { promptId: prompt.id, body: prompt.body, source: 'restore' },
     });
-    return this.prisma.prompt.update({
+    const restored = await this.prisma.prompt.update({
       where: { id: prompt.id },
       data: { body: snapshot.body },
     });
+    await this.cache.bumpUserVersion(userId); // 回滚也是修改——写后立即可见
+    return restored;
   }
 
   async remove(userId: number, id: number): Promise<void> {
     await this.ensureOwned(userId, id); // 先验身份，通过后才敢删
     await this.prisma.prompt.delete({ where: { id } });
+    await this.cache.bumpUserVersion(userId); // 删完列表也变了，版本+1
     // 不 return 任何东西——204 的语义就是「办完了，没话要说」
   }
 
@@ -162,18 +189,21 @@ export class PromptsService {
     await this.prisma.promptTag.create({
       data: { promptId: prompt.id, tagId: tag.id },
     });
+    await this.cache.bumpUserVersion(userId); // 列表里会多出一个标签，版本+1
     // 重新查一遍：返回带新标签的完整提示词
     return this.findOne(userId, promptId);
   }
 
   async create(userId: number, dto: CreatePromptDto) {
-    return this.prisma.prompt.create({
+    const created = await this.prisma.prompt.create({
       data: {
         title: dto.title,
         body: dto.body,
         userId, // 归属人从 token 解冻出来，请求体里写了什么 userId 都不理
       },
     });
+    await this.cache.bumpUserVersion(userId); // 新建也要让列表立刻见到
+    return created;
   }
 
   /**
@@ -297,6 +327,10 @@ export class PromptsService {
       });
       report.created++;
     }
+    // 导入成功 ≥1 行才 bump：全被拒的导入没改数据，不用失效缓存
+    if (report.created > 0) {
+      await this.cache.bumpUserVersion(userId);
+    }
     return report;
   }
 
@@ -311,15 +345,18 @@ export class PromptsService {
     await this.prisma.promptTag.deleteMany({
       where: { promptId: prompt.id, tagId }, // 双条件把范围锁死：只可能命中 0 或 1 行
     });
+    await this.cache.bumpUserVersion(userId); // 列表里的标签少了，版本+1
   }
 
   async setFavorite(userId: number, id: number, value: boolean) {
     await this.ensureOwned(userId, id);
     // 幂等的关键：写入「明确的目标值」，不是「取反」——
     // 发 1 次和发 100 次结果相同，这就是 PUT 对世界的承诺
-    return this.prisma.prompt.update({
+    const updated = await this.prisma.prompt.update({
       where: { id },
       data: { isFavorite: value },
     });
+    await this.cache.bumpUserVersion(userId); // 列表里能看到收藏标记，版本+1
+    return updated;
   }
 }

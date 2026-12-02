@@ -35,7 +35,11 @@ model Prompt {
   tags      PromptTag[]
   aiTasks   AiTask[]
   snapshots PromptSnapshot[] // 版本历史：这条提示词的所有快照（模块 3）
-  @@index([userId])
+  // Task 4（性能）：单列索引升级为复合索引 (user_id, created_at DESC)——
+  // 列表的固定姿势是 WHERE user_id=? ORDER BY created_at DESC，
+  // 复合索引把「过滤 + 排序」一起吃进索引里，EXPLAIN 里的 Sort 节点直接消失；
+  // 左前缀原则保证只按 user_id 查的老场景照样吃到这个索引
+  @@index([userId, createdAt(sort: Desc)])
   @@map("prompts")
 }
 
